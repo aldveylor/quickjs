@@ -1299,7 +1299,15 @@ JS_EXTERN int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
                             int argc, JSValueConst *argv);
 
 JS_EXTERN bool JS_IsJobPending(JSRuntime *rt);
+/* Helpers used by the snapshotable Capmes host. */
+JS_EXTERN void capmes_mark_context(JSRuntime *rt, JSContext *ctx, JS_MarkFunc *mark_func);
+JS_EXTERN bool capmes_is_syntax_error(JSContext *ctx, JSValueConst value);
+JS_EXTERN uint32_t capmes_get_job_origin(JSRuntime *rt);
+JS_EXTERN void capmes_set_job_origin(JSRuntime *rt, uint32_t origin);
+
 JS_EXTERN JSContext *JS_GetPendingJobContext(JSRuntime *rt);
+/* pctx is optional. Duplicate the returned context to keep it beyond the
+   next call to JS_ExecutePendingJob. */
 JS_EXTERN int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx);
 
 /* Structure to retrieve (de)serialized SharedArrayBuffer objects. */

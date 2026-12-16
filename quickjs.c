@@ -393,6 +393,8 @@ struct JSRuntime {
     void *host_promise_rejection_tracker_opaque;
 
     struct list_head job_list; /* list of JSJobEntry.link */
+    JSContext *last_job_context; /* owns the context returned to a native caller */
+    uint32_t capmes_origin; /* host-authenticated submission route */
 
     bool module_normalize_has_attr;
     union {
@@ -1077,6 +1079,7 @@ typedef struct JSJobEntry {
     struct list_head link;
     JSContext *ctx;
     JSJobFunc *job_func;
+    uint32_t capmes_origin;
     int argc;
     JSValue argv[];
 } JSJobEntry;
@@ -2488,8 +2491,9 @@ void JS_SetSharedArrayBufferFunctions(JSRuntime *rt,
 }
 
 /* return 0 if OK, < 0 if exception */
-int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
-                  int argc, JSValueConst *argv)
+static int enqueue_job_with_origin(JSContext *ctx, JSJobFunc *job_func,
+                                   int argc, JSValueConst *argv,
+                                   uint32_t origin)
 {
     JSRuntime *rt = ctx->rt;
     JSJobEntry *e;
@@ -2500,14 +2504,32 @@ int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
     e = js_malloc(ctx, sizeof(*e) + argc * sizeof(JSValue));
     if (!e)
         return -1;
-    e->ctx = ctx;
+    e->ctx = JS_DupContext(ctx);
     e->job_func = job_func;
+    e->capmes_origin = origin;
     e->argc = argc;
     for(i = 0; i < argc; i++) {
         e->argv[i] = js_dup(argv[i]);
     }
     list_add_tail(&e->link, &rt->job_list);
     return 0;
+}
+
+int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
+                  int argc, JSValueConst *argv)
+{
+    return enqueue_job_with_origin(ctx, job_func, argc, argv,
+                                   ctx->rt->capmes_origin);
+}
+
+uint32_t capmes_get_job_origin(JSRuntime *rt)
+{
+    return rt->capmes_origin;
+}
+
+void capmes_set_job_origin(JSRuntime *rt, uint32_t origin)
+{
+    rt->capmes_origin = origin;
 }
 
 bool JS_IsJobPending(JSRuntime *rt)
@@ -2532,8 +2554,14 @@ int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
     JSValue res;
     int i, ret;
 
+    if (rt->last_job_context) {
+        ctx = rt->last_job_context;
+        rt->last_job_context = NULL;
+        JS_FreeContext(ctx);
+    }
     if (list_empty(&rt->job_list)) {
-        *pctx = NULL;
+        if (pctx)
+            *pctx = NULL;
         return 0;
     }
 
@@ -2541,7 +2569,10 @@ int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
     e = list_entry(rt->job_list.next, JSJobEntry, link);
     list_del(&e->link);
     ctx = e->ctx;
+    uint32_t previous_origin = rt->capmes_origin;
+    rt->capmes_origin = e->capmes_origin;
     res = e->job_func(e->ctx, e->argc, vc(e->argv));
+    rt->capmes_origin = previous_origin;
     for(i = 0; i < e->argc; i++)
         JS_FreeValue(ctx, e->argv[i]);
     if (JS_IsException(res))
@@ -2550,7 +2581,15 @@ int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
         ret = 1;
     JS_FreeValue(ctx, res);
     js_free(ctx, e);
-    *pctx = ctx;
+    if (pctx) {
+        JSContext *previous = rt->last_job_context;
+        rt->last_job_context = ctx;
+        *pctx = ctx;
+        if (previous)
+            JS_FreeContext(previous);
+    } else {
+        JS_FreeContext(ctx);
+    }
     return ret;
 }
 
@@ -2651,9 +2690,12 @@ void JS_FreeRuntime(JSRuntime *rt)
         JSJobEntry *e = list_entry(el, JSJobEntry, link);
         for(i = 0; i < e->argc; i++)
             JS_FreeValueRT(rt, e->argv[i]);
+        JS_FreeContext(e->ctx);
         js_free_rt(rt, e);
     }
     init_list_head(&rt->job_list);
+    if (rt->last_job_context)
+        JS_FreeContext(rt->last_job_context);
 
     JS_RunGC(rt);
 
@@ -7225,6 +7267,22 @@ static void add_gc_object(JSRuntime *rt, JSGCObjectHeader *h,
 static void remove_gc_object(JSGCObjectHeader *h)
 {
     list_del(&h->link);
+}
+
+void capmes_mark_context(JSRuntime *rt, JSContext *ctx, JS_MarkFunc *mark_func)
+{
+    mark_func(rt, &ctx->header);
+}
+
+bool capmes_is_syntax_error(JSContext *ctx, JSValueConst value)
+{
+    if (!JS_IsError(value))
+        return false;
+    JSValue proto = JS_GetPrototype(ctx, value);
+    bool match = JS_IsObject(proto) &&
+        JS_VALUE_GET_PTR(proto) == JS_VALUE_GET_PTR(ctx->native_error_proto[JS_SYNTAX_ERROR]);
+    JS_FreeValue(ctx, proto);
+    return match;
 }
 
 void JS_MarkValue(JSRuntime *rt, JSValueConst val, JS_MarkFunc *mark_func)
@@ -55633,6 +55691,7 @@ typedef struct JSPromiseReactionData {
     struct list_head link; /* not used in promise_reaction_job */
     JSValue resolving_funcs[2];
     JSValue handler;
+    uint32_t capmes_origin;
 } JSPromiseReactionData;
 
 JSPromiseStateEnum JS_PromiseState(JSContext *ctx, JSValueConst promise)
@@ -55803,7 +55862,7 @@ static void fulfill_or_reject_promise(JSContext *ctx, JSValueConst promise,
         args[2] = rd->handler;
         args[3] = js_bool(is_reject);
         args[4] = value;
-        JS_EnqueueJob(ctx, promise_reaction_job, 5, args);
+        enqueue_job_with_origin(ctx, promise_reaction_job, 5, args, rd->capmes_origin);
         list_del(&rd->link);
         promise_reaction_data_free(ctx->rt, rd);
     }
@@ -56609,6 +56668,7 @@ static __exception int perform_promise_then(JSContext *ctx,
         if (!JS_IsFunction(ctx, handler))
             handler = JS_UNDEFINED;
         rd->handler = js_dup(handler);
+        rd->capmes_origin = ctx->rt->capmes_origin;
         rd_array[i] = rd;
     }
 
@@ -56625,7 +56685,7 @@ static __exception int perform_promise_then(JSContext *ctx,
         args[2] = rd->handler;
         args[3] = js_bool(i);
         args[4] = s->promise_result;
-        JS_EnqueueJob(ctx, promise_reaction_job, 5, args);
+        enqueue_job_with_origin(ctx, promise_reaction_job, 5, args, rd->capmes_origin);
         for(i = 0; i < 2; i++)
             promise_reaction_data_free(ctx->rt, rd_array[i]);
     }
