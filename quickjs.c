@@ -370,6 +370,7 @@ struct JSRuntime {
     uintptr_t stack_limit; /* lower stack limit */
 
     JSValue current_exception;
+    JSValue global_var_uninitialized;
     /* true if inside an out of memory error, to avoid recursing */
     bool in_out_of_memory;
     /* true if inside build_backtrace, to avoid recursing */
@@ -2698,6 +2699,8 @@ void JS_FreeRuntime(JSRuntime *rt)
 #endif
 
     assert(list_empty(&rt->gc_obj_list));
+
+    JS_FreeValueRT(rt, rt->global_var_uninitialized);
 
     /* free the classes */
     for(i = 0; i < rt->class_count; i++) {
@@ -7998,6 +8001,33 @@ JSValue JS_GetGlobalObject(JSContext *ctx)
     return js_dup(ctx->global_obj);
 }
 
+static int set_global_object(JSContext *ctx, JSValue *slot, JSValueConst obj)
+{
+    if (!JS_IsObject(obj) ||
+        (JS_VALUE_GET_OBJ(obj)->class_id != JS_CLASS_OBJECT &&
+         JS_VALUE_GET_OBJ(obj)->class_id != JS_CLASS_PROXY)) {
+        JS_ThrowTypeError(ctx, "expected an ordinary global object or Proxy");
+        return -1;
+    }
+    set_value(ctx, slot, js_dup(obj));
+    return 0;
+}
+
+int JS_SetGlobalObject(JSContext *ctx, JSValueConst obj)
+{
+    return set_global_object(ctx, &ctx->global_obj, obj);
+}
+
+JSValue JS_GetGlobalVariableObject(JSContext *ctx)
+{
+    return js_dup(ctx->global_var_obj);
+}
+
+int JS_SetGlobalVariableObject(JSContext *ctx, JSValueConst obj)
+{
+    return set_global_object(ctx, &ctx->global_var_obj, obj);
+}
+
 /* WARNING: obj is freed */
 JSValue JS_Throw(JSContext *ctx, JSValue obj)
 {
@@ -11697,165 +11727,185 @@ static JSValue JS_ThrowSyntaxErrorVarRedeclaration(JSContext *ctx, JSAtom prop)
     return JS_ThrowSyntaxErrorAtom(ctx, "redeclaration of '%s'", prop);
 }
 
-/* flags is 0, DEFINE_GLOBAL_LEX_VAR or DEFINE_GLOBAL_FUNC_VAR */
-/* XXX: could support exotic global object. */
-static int JS_CheckDefineGlobalVar(JSContext *ctx, JSAtom prop, int flags)
+/* Hold the object across calls to an exotic method, which can reenter the host. */
+static int get_global_own_flags(JSContext *ctx, JSValueConst obj, JSAtom prop,
+                                int *flags)
 {
-    JSObject *p;
-    JSShapeProperty *prs;
-
-    p = JS_VALUE_GET_OBJ(ctx->global_obj);
-    prs = find_own_property1(p, prop);
-    /* XXX: should handle JS_PROP_AUTOINIT */
-    if (flags & DEFINE_GLOBAL_LEX_VAR) {
-        if (prs && !(prs->flags & JS_PROP_CONFIGURABLE))
-            goto fail_redeclaration;
-    } else {
-        if (!prs && !p->extensible)
-            goto define_error;
-        if (flags & DEFINE_GLOBAL_FUNC_VAR) {
-            if (prs) {
-                if (!(prs->flags & JS_PROP_CONFIGURABLE) &&
-                    ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET ||
-                     ((prs->flags & (JS_PROP_WRITABLE | JS_PROP_ENUMERABLE)) !=
-                      (JS_PROP_WRITABLE | JS_PROP_ENUMERABLE)))) {
-                define_error:
-                    JS_ThrowTypeErrorAtom(ctx, "cannot define variable '%s'",
-                                          prop);
-                    return -1;
-                }
-            }
-        }
-    }
-    /* check if there already is a lexical declaration */
-    p = JS_VALUE_GET_OBJ(ctx->global_var_obj);
-    prs = find_own_property1(p, prop);
-    if (prs) {
-    fail_redeclaration:
-        JS_ThrowSyntaxErrorVarRedeclaration(ctx, prop);
-        return -1;
-    }
-    return 0;
+    int ret;
+    js_dup(obj);
+    ret = JS_GetOwnPropertyFlagsInternal(ctx, flags, JS_VALUE_GET_OBJ(obj), prop);
+    JS_FreeValue(ctx, obj);
+    return ret;
 }
 
-/* def_flags is (0, DEFINE_GLOBAL_LEX_VAR) |
-   JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE */
-/* XXX: could support exotic global object. */
+/* flags is 0, DEFINE_GLOBAL_LEX_VAR or DEFINE_GLOBAL_FUNC_VAR */
+static int JS_CheckDefineGlobalVar(JSContext *ctx, JSAtom prop, int flags)
+{
+    int ret, prop_flags;
+    JSValue obj = js_dup(ctx->global_obj);
+
+    ret = JS_GetOwnPropertyFlagsInternal(ctx, &prop_flags, JS_VALUE_GET_OBJ(obj), prop);
+    if (!ret && !(flags & DEFINE_GLOBAL_LEX_VAR)) {
+        int extensible = JS_IsExtensible(ctx, obj);
+        if (extensible <= 0) {
+            JS_FreeValue(ctx, obj);
+            if (!extensible)
+                JS_ThrowTypeErrorAtom(ctx, "cannot define variable '%s'", prop);
+            return -1;
+        }
+    }
+    JS_FreeValue(ctx, obj);
+    if (ret < 0)
+        return -1;
+    if (ret && !(prop_flags & JS_PROP_CONFIGURABLE)) {
+        if (flags & DEFINE_GLOBAL_LEX_VAR)
+            goto fail_redeclaration;
+        if ((flags & DEFINE_GLOBAL_FUNC_VAR) &&
+            ((prop_flags & JS_PROP_GETSET) ||
+             (prop_flags & (JS_PROP_WRITABLE | JS_PROP_ENUMERABLE)) !=
+             (JS_PROP_WRITABLE | JS_PROP_ENUMERABLE))) {
+            JS_ThrowTypeErrorAtom(ctx, "cannot define variable '%s'", prop);
+            return -1;
+        }
+    }
+
+    obj = ctx->global_var_obj;
+    bool proxy = JS_VALUE_GET_OBJ(obj)->class_id == JS_CLASS_PROXY;
+    ret = get_global_own_flags(ctx, obj, prop, &prop_flags);
+    if (ret < 0)
+        return -1;
+    if (ret && !(proxy && (flags & DEFINE_GLOBAL_LEX_VAR) &&
+                 (prop_flags & JS_PROP_CONFIGURABLE)))
+        goto fail_redeclaration;
+    return 0;
+
+fail_redeclaration:
+    JS_ThrowSyntaxErrorVarRedeclaration(ctx, prop);
+    return -1;
+}
+
 static int JS_DefineGlobalVar(JSContext *ctx, JSAtom prop, int def_flags)
 {
-    JSObject *p;
-    JSShapeProperty *prs;
-    JSProperty *pr;
-    JSValue val;
-    int flags;
+    bool lexical = (def_flags & DEFINE_GLOBAL_LEX_VAR) != 0;
+    JSValue obj = js_dup(lexical ? ctx->global_var_obj : ctx->global_obj);
+    int prop_flags, flags, ret;
 
-    if (def_flags & DEFINE_GLOBAL_LEX_VAR) {
-        p = JS_VALUE_GET_OBJ(ctx->global_var_obj);
-        flags = JS_PROP_ENUMERABLE | (def_flags & JS_PROP_WRITABLE) |
-            JS_PROP_CONFIGURABLE;
-        val = JS_UNINITIALIZED;
-    } else {
-        p = JS_VALUE_GET_OBJ(ctx->global_obj);
-        flags = JS_PROP_ENUMERABLE | JS_PROP_WRITABLE |
-            (def_flags & JS_PROP_CONFIGURABLE);
-        val = JS_UNDEFINED;
+    ret = JS_GetOwnPropertyFlagsInternal(ctx, &prop_flags, JS_VALUE_GET_OBJ(obj), prop);
+    if (ret < 0 || (ret && !lexical))
+        goto done;
+    flags = JS_PROP_HAS_CONFIGURABLE | JS_PROP_HAS_ENUMERABLE |
+            JS_PROP_HAS_WRITABLE | JS_PROP_ENUMERABLE | JS_PROP_THROW;
+    if (lexical)
+        flags |= JS_PROP_CONFIGURABLE | (def_flags & JS_PROP_WRITABLE);
+    else
+        flags |= JS_PROP_WRITABLE | (def_flags & JS_PROP_CONFIGURABLE);
+    /* Keep an existing value visible while its new initializer runs. */
+    JSValue value = JS_UNDEFINED;
+    if (!ret) {
+        flags |= JS_PROP_HAS_VALUE;
+        if (lexical)
+            value = ctx->rt->global_var_uninitialized;
     }
-    prs = find_own_property1(p, prop);
-    if (prs)
-        return 0;
-    if (!p->extensible)
-        return 0;
-    pr = add_property(ctx, p, prop, flags);
-    if (unlikely(!pr))
-        return -1;
-    pr->u.value = val;
-    return 0;
+    ret = JS_DefineProperty(ctx, obj, prop, value, JS_UNDEFINED, JS_UNDEFINED, flags);
+
+done:
+    JS_FreeValue(ctx, obj);
+    return ret < 0 ? -1 : 0;
 }
 
 /* 'def_flags' is 0 or JS_PROP_CONFIGURABLE. */
-/* XXX: could support exotic global object. */
 static int JS_DefineGlobalFunction(JSContext *ctx, JSAtom prop,
                                    JSValue func, int def_flags)
 {
+    JSValue obj = js_dup(ctx->global_obj);
+    int prop_flags, ret, flags;
 
-    JSObject *p;
-    JSShapeProperty *prs;
-    int flags;
-
-    p = JS_VALUE_GET_OBJ(ctx->global_obj);
-    prs = find_own_property1(p, prop);
-    flags = JS_PROP_HAS_VALUE | JS_PROP_THROW;
-    if (!prs || (prs->flags & JS_PROP_CONFIGURABLE)) {
-        flags |= JS_PROP_ENUMERABLE | JS_PROP_WRITABLE | def_flags |
-            JS_PROP_HAS_CONFIGURABLE | JS_PROP_HAS_WRITABLE | JS_PROP_HAS_ENUMERABLE;
+    ret = JS_GetOwnPropertyFlagsInternal(ctx, &prop_flags, JS_VALUE_GET_OBJ(obj), prop);
+    if (ret >= 0) {
+        flags = JS_PROP_HAS_VALUE | JS_PROP_THROW;
+        if (!ret || (prop_flags & JS_PROP_CONFIGURABLE)) {
+            flags |= JS_PROP_ENUMERABLE | JS_PROP_WRITABLE | def_flags |
+                JS_PROP_HAS_CONFIGURABLE | JS_PROP_HAS_WRITABLE | JS_PROP_HAS_ENUMERABLE;
+        }
+        ret = JS_DefineProperty(ctx, obj, prop, func,
+                                JS_UNDEFINED, JS_UNDEFINED, flags);
     }
-    if (JS_DefineProperty(ctx, ctx->global_obj, prop, func,
-                          JS_UNDEFINED, JS_UNDEFINED, flags) < 0)
-        return -1;
-    return 0;
+    JS_FreeValue(ctx, obj);
+    return ret < 0 ? -1 : 0;
 }
 
-static JSValue JS_GetGlobalVar(JSContext *ctx, JSAtom prop,
-                               bool throw_ref_error)
+/* Fetch the descriptor without letting the proxy's get trap mask the TDZ. */
+static int get_global_lexical_binding(JSContext *ctx, JSValueConst obj, JSAtom prop,
+                                      JSPropertyDescriptor *desc, bool initialize)
 {
-    JSObject *p;
-    JSShapeProperty *prs;
-    JSProperty *pr;
-
-    /* no exotic behavior is possible in global_var_obj */
-    p = JS_VALUE_GET_OBJ(ctx->global_var_obj);
-    prs = find_own_property(&pr, p, prop);
-    if (prs) {
-        /* XXX: should handle JS_PROP_TMASK properties */
-        if (unlikely(JS_IsUninitialized(pr->u.value)))
-            return JS_ThrowReferenceErrorUninitialized(ctx, prs->atom);
-        return js_dup(pr->u.value);
+    int ret = JS_GetOwnProperty(ctx, desc, obj, prop);
+    if (ret > 0 && !initialize && JS_IsSymbol(desc->value) &&
+        JS_VALUE_GET_PTR(desc->value) == JS_VALUE_GET_PTR(ctx->rt->global_var_uninitialized)) {
+        js_free_desc(ctx, desc);
+        JS_ThrowReferenceErrorUninitialized(ctx, prop);
+        return -1;
     }
-
-    /* fast path */
-    p = JS_VALUE_GET_OBJ(ctx->global_obj);
-    prs = find_own_property(&pr, p, prop);
-    if (prs) {
-        if (likely((prs->flags & JS_PROP_TMASK) == 0))
-            return js_dup(pr->u.value);
-    }
-    return JS_GetPropertyInternal(ctx, ctx->global_obj, prop,
-                                 ctx->global_obj, throw_ref_error);
+    return ret;
 }
 
-/* construct a reference to a global variable */
+static JSValue JS_GetGlobalVar(JSContext *ctx, JSAtom prop, bool throw_ref_error)
+{
+    JSValue obj = js_dup(ctx->global_var_obj);
+    JSPropertyDescriptor desc;
+    int ret = get_global_lexical_binding(ctx, obj, prop, &desc, false);
+    if (ret) {
+        JSValue value = JS_EXCEPTION;
+        if (ret > 0) {
+            if (JS_VALUE_GET_OBJ(obj)->class_id == JS_CLASS_PROXY ||
+                (desc.flags & JS_PROP_GETSET))
+                value = JS_GetProperty(ctx, obj, prop);
+            else
+                value = js_dup(desc.value);
+            js_free_desc(ctx, &desc);
+        }
+        JS_FreeValue(ctx, obj);
+        return value;
+    }
+    JS_FreeValue(ctx, obj);
+
+    obj = js_dup(ctx->global_obj);
+    if (throw_ref_error && JS_VALUE_GET_OBJ(obj)->class_id == JS_CLASS_PROXY) {
+        ret = JS_HasProperty(ctx, obj, prop);
+        if (ret <= 0) {
+            JS_FreeValue(ctx, obj);
+            return ret < 0 ? JS_EXCEPTION : JS_ThrowReferenceErrorNotDefined(ctx, prop);
+        }
+    }
+    JSValue value = JS_GetPropertyInternal(ctx, obj, prop, obj, throw_ref_error);
+    JS_FreeValue(ctx, obj);
+    return value;
+}
+
+/* Construct a reference to a global variable. */
 static int JS_GetGlobalVarRef(JSContext *ctx, JSAtom prop, JSValue *sp)
 {
-    JSObject *p;
-    JSShapeProperty *prs;
-    JSProperty *pr;
-
-    /* no exotic behavior is possible in global_var_obj */
-    p = JS_VALUE_GET_OBJ(ctx->global_var_obj);
-    prs = find_own_property(&pr, p, prop);
-    if (prs) {
-        /* XXX: should handle JS_PROP_AUTOINIT properties? */
-        /* XXX: conformance: do these tests in
-           OP_put_var_ref/OP_get_var_ref ? */
-        if (unlikely(JS_IsUninitialized(pr->u.value))) {
-            JS_ThrowReferenceErrorUninitialized(ctx, prs->atom);
-            return -1;
+    JSValue obj = js_dup(ctx->global_var_obj);
+    JSPropertyDescriptor desc;
+    int ret = get_global_lexical_binding(ctx, obj, prop, &desc, false);
+    if (ret > 0) {
+        int flags = desc.flags;
+        js_free_desc(ctx, &desc);
+        if (!(flags & JS_PROP_WRITABLE)) {
+            JS_ThrowTypeErrorReadOnly(ctx, JS_PROP_THROW, prop);
+            ret = -1;
         }
-        if (unlikely(!(prs->flags & JS_PROP_WRITABLE))) {
-            return JS_ThrowTypeErrorReadOnly(ctx, JS_PROP_THROW, prop);
-        }
-        sp[0] = js_dup(ctx->global_var_obj);
-    } else {
-        int ret;
-        ret = JS_HasProperty(ctx, ctx->global_obj, prop);
+    } else if (!ret) {
+        JS_FreeValue(ctx, obj);
+        obj = js_dup(ctx->global_obj);
+        ret = JS_HasProperty(ctx, obj, prop);
+    }
+    if (ret <= 0) {
+        JS_FreeValue(ctx, obj);
         if (ret < 0)
             return -1;
-        if (ret) {
-            sp[0] = js_dup(ctx->global_obj);
-        } else {
-            sp[0] = JS_UNDEFINED;
-        }
+        obj = JS_UNDEFINED;
     }
+    sp[0] = obj;
     sp[1] = JS_AtomToValue(ctx, prop);
     return 0;
 }
@@ -11866,68 +11916,64 @@ static int JS_GetGlobalVarRef(JSContext *ctx, JSAtom prop, JSValue *sp)
 static inline int JS_SetGlobalVar(JSContext *ctx, JSAtom prop, JSValue val,
                                   int flag)
 {
-    JSObject *p;
-    JSShapeProperty *prs;
-    JSProperty *pr;
+    JSValue obj = js_dup(ctx->global_var_obj);
+    JSPropertyDescriptor desc;
     int ret;
 
-    /* no exotic behavior is possible in global_var_obj */
-    p = JS_VALUE_GET_OBJ(ctx->global_var_obj);
-    prs = find_own_property(&pr, p, prop);
-    if (prs) {
-        /* XXX: should handle JS_PROP_AUTOINIT properties? */
-        if (flag != 1) {
-            if (unlikely(JS_IsUninitialized(pr->u.value))) {
-                JS_FreeValue(ctx, val);
-                JS_ThrowReferenceErrorUninitialized(ctx, prs->atom);
-                return -1;
-            }
-            if (unlikely(!(prs->flags & JS_PROP_WRITABLE))) {
-                JS_FreeValue(ctx, val);
-                return JS_ThrowTypeErrorReadOnly(ctx, JS_PROP_THROW, prop);
-            }
+    ret = get_global_lexical_binding(ctx, obj, prop, &desc, flag == 1);
+    if (ret) {
+        if (ret > 0) {
+            int flags = desc.flags;
+            js_free_desc(ctx, &desc);
+            if (flag == 1)
+                ret = JS_DefineProperty(ctx, obj, prop, val, JS_UNDEFINED,
+                                        JS_UNDEFINED, JS_PROP_HAS_VALUE | JS_PROP_THROW);
+            else if (!(flags & JS_PROP_WRITABLE))
+                ret = JS_ThrowTypeErrorReadOnly(ctx, JS_PROP_THROW, prop);
+            else
+                ret = JS_SetProperty(ctx, obj, prop, js_dup(val));
         }
-        set_value(ctx, &pr->u.value, val);
-        return 0;
+        goto done;
     }
+    JS_FreeValue(ctx, obj);
 
-    p = JS_VALUE_GET_OBJ(ctx->global_obj);
-    prs = find_own_property(&pr, p, prop);
-    if (prs) {
-        if (likely((prs->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE |
-                                  JS_PROP_LENGTH)) == JS_PROP_WRITABLE)) {
-            /* fast path */
-            set_value(ctx, &pr->u.value, val);
-            return 0;
-        }
+    obj = js_dup(ctx->global_obj);
+    JSObject *p = JS_VALUE_GET_OBJ(obj);
+    JSProperty *pr;
+    JSShapeProperty *prs = find_own_property(&pr, p, prop);
+    if (prs && (prs->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE | JS_PROP_LENGTH)) ==
+                JS_PROP_WRITABLE) {
+        set_value(ctx, &pr->u.value, js_dup(val));
+        ret = 1;
+        goto done;
     }
-    /* slow path */
-    ret = JS_HasProperty(ctx, ctx->global_obj, prop);
-    if (ret < 0) {
-        JS_FreeValue(ctx, val);
-        return -1;
-    }
-    if (ret == 0 && is_strict_mode(ctx)) {
-        JS_FreeValue(ctx, val);
+    ret = JS_HasProperty(ctx, obj, prop);
+    if (ret < 0)
+        goto done;
+    if (!ret && is_strict_mode(ctx)) {
         JS_ThrowReferenceErrorNotDefined(ctx, prop);
-        return -1;
+        ret = -1;
+        goto done;
     }
-    return JS_SetPropertyInternal(ctx, ctx->global_obj, prop, val,
-                                  JS_PROP_THROW_STRICT);
+    ret = JS_SetPropertyInternal(ctx, obj, prop, js_dup(val), JS_PROP_THROW_STRICT);
+
+done:
+    JS_FreeValue(ctx, val);
+    JS_FreeValue(ctx, obj);
+    return ret < 0 ? -1 : 0;
 }
 
 /* return -1, false or true */
 static int JS_DeleteGlobalVar(JSContext *ctx, JSAtom prop)
 {
-    JSProperty *pr;
-    JSObject *p;
-
-    /* 9.1.1.4.7 DeleteBinding ( N ) */
-    p = JS_VALUE_GET_OBJ(ctx->global_var_obj);
-    if (find_own_property(&pr, p, prop))
-        return false; /* lexical variables cannot be deleted */
-    p = JS_VALUE_GET_OBJ(ctx->global_obj);
-    return delete_property(ctx, p, prop);
+    int flags;
+    int ret = get_global_own_flags(ctx, ctx->global_var_obj, prop, &flags);
+    if (ret)
+        return ret < 0 ? -1 : false; /* lexical variables cannot be deleted */
+    JSValue obj = js_dup(ctx->global_obj);
+    ret = delete_property(ctx, JS_VALUE_GET_OBJ(obj), prop);
+    JS_FreeValue(ctx, obj);
+    return ret;
 }
 
 /* return -1, false or true. return false if not configurable or
@@ -52713,17 +52759,12 @@ static int js_proxy_define_own_property(JSContext *ctx, JSValueConst obj,
                     goto fail1;
                 }
             }
-        } else if (flags & JS_PROP_HAS_VALUE) {
-            if ((desc.flags & (JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE)) ==
-                JS_PROP_WRITABLE && !(flags & JS_PROP_WRITABLE)) {
-                /* missing-proxy-check feature */
-                goto fail1;
-            } else if ((desc.flags & (JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE)) == 0 &&
-                !js_same_value(ctx, val, desc.value)) {
-                goto fail1;
-            }
+        } else if ((flags & JS_PROP_HAS_VALUE) &&
+                   !(desc.flags & (JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE)) &&
+                   !js_same_value(ctx, val, desc.value)) {
+            goto fail1;
         }
-        if (flags & JS_PROP_HAS_WRITABLE) {
+        if ((flags & (JS_PROP_HAS_WRITABLE | JS_PROP_WRITABLE)) == JS_PROP_HAS_WRITABLE) {
             if ((desc.flags & (JS_PROP_GETSET | JS_PROP_CONFIGURABLE |
                                JS_PROP_WRITABLE)) == JS_PROP_WRITABLE) {
                 /* proxy-missing-checks */
@@ -58811,6 +58852,13 @@ static int JS_AddIntrinsicBasicObjects(JSContext *ctx)
                                                   JS_CLASS_OBJECT, 64);
     if (JS_IsException(ctx->global_obj))
         return -1;
+    /* A JS value is needed because a Proxy can observe lexical descriptors. */
+    if (!JS_IsSymbol(ctx->rt->global_var_uninitialized)) {
+        JSValue obj = JS_NewSymbol(ctx, "uninitialized global variable", false);
+        if (JS_IsException(obj))
+            return -1;
+        ctx->rt->global_var_uninitialized = obj;
+    }
     ctx->global_var_obj = JS_NewObjectProtoClassAlloc(ctx, JS_NULL,
                                                       JS_CLASS_OBJECT, 16);
     if (JS_IsException(ctx->global_var_obj))

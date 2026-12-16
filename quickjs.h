@@ -1052,6 +1052,15 @@ JS_EXTERN JSValue JS_EvalThis2(JSContext *ctx, JSValueConst this_obj,
                               const char *input, size_t input_len,
                               JSEvalOptions *options);
 JS_EXTERN JSValue JS_GetGlobalObject(JSContext *ctx);
+/* The setters retain an ordinary object or Proxy from the same runtime.
+   Replacing the global object leaves its globalThis property to the host. */
+JS_EXTERN int JS_SetGlobalObject(JSContext *ctx, JSValueConst obj);
+/* Returns a new reference to the object backing the global lexical bindings.
+   A Proxy can observe declaration and initialization through defineProperty
+   and assignment to writable bindings through set. Existing configurable
+   bindings on a Proxy can be redeclared by subsequent global scripts. */
+JS_EXTERN JSValue JS_GetGlobalVariableObject(JSContext *ctx);
+JS_EXTERN int JS_SetGlobalVariableObject(JSContext *ctx, JSValueConst obj);
 JS_EXTERN int JS_IsInstanceOf(JSContext *ctx, JSValueConst val, JSValueConst obj);
 JS_EXTERN int JS_DefineProperty(JSContext *ctx, JSValueConst this_obj,
                                 JSAtom prop, JSValueConst val,

@@ -1179,6 +1179,80 @@ static void proxy_own_keys_huge_length(void)
     JS_FreeRuntime(rt);
 }
 
+static void global_object_proxies(void)
+{
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSContext *peer = JS_NewContext(rt);
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue lexical = JS_GetGlobalVariableObject(ctx);
+    JSValue handler = eval(ctx,
+        "(() => {"
+        "  const events = globalThis.events = [];"
+        "  return {"
+        "    defineProperty(target, name, descriptor) {"
+        "      events.push('define:' + name);"
+        "      return Reflect.defineProperty(target, name, descriptor);"
+        "    },"
+        "    set(target, name, value) {"
+        "      events.push('set:' + name);"
+        "      return Reflect.set(target, name, value);"
+        "    }"
+        "  };"
+        "})()");
+    assert(!JS_IsException(handler));
+    JSValue global_proxy = JS_NewProxy(ctx, global, handler);
+    JSValue lexical_proxy = JS_NewProxy(ctx, lexical, handler);
+    assert(JS_SetGlobalObject(ctx, global_proxy) == 0);
+    assert(JS_SetGlobalVariableObject(ctx, lexical_proxy) == 0);
+    JSValue retained = JS_GetGlobalVariableObject(ctx);
+    assert(JS_IsStrictEqual(ctx, retained, lexical_proxy));
+    JS_FreeValue(ctx, retained);
+    JS_FreeValue(ctx, handler);
+    JS_FreeValue(ctx, global_proxy);
+    JS_FreeValue(ctx, lexical_proxy);
+
+    JSValue result = eval(ctx,
+        "const [name] = ['first']; let [count] = [3];"
+        "var [ordinary] = [4]; ordinary = 5;"
+        "function observe() { return name; }");
+    assert(!JS_IsException(result));
+    JS_FreeValue(ctx, result);
+    result = eval(ctx, "events.join(',')");
+    const char *events = JS_ToCString(ctx, result);
+    assert(events && !strcmp(events, "define:name,define:count,define:ordinary,define:observe,"
+                                     "define:name,define:count,set:ordinary,set:ordinary"));
+    JS_FreeCString(ctx, events);
+    JS_FreeValue(ctx, result);
+
+    result = eval(ctx, "const [name] = [name + '!']; [count] = [6];"
+                       "observe() === 'first!' && count === 6 && ordinary === 5 &&"
+                       "events.includes('set:count') && !Object.hasOwn(this, 'name')");
+    assert(JS_IsBool(result) && JS_ToBool(ctx, result));
+    JS_FreeValue(ctx, result);
+    result = eval(ctx, "name = 'no'");
+    assert(JS_IsException(result));
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    result = eval(ctx, "const [fresh] = [fresh]");
+    assert(JS_IsException(result));
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    result = eval(ctx, "missingGlobal");
+    assert(JS_IsException(result));
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    result = eval(peer, "const [name] = ['other']");
+    assert(!JS_IsException(result));
+    JS_FreeValue(peer, result);
+    result = eval(peer, "const [name] = ['retry']");
+    assert(JS_IsException(result));
+    JS_FreeValue(peer, JS_GetException(peer));
+
+    JS_FreeValue(ctx, lexical);
+    JS_FreeValue(ctx, global);
+    JS_FreeContext(peer);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 static int gop_get_own_property(JSContext *ctx, JSPropertyDescriptor *desc,
                                 JSValueConst obj, JSAtom prop)
 {
@@ -2471,6 +2545,7 @@ int main(void)
     backtrace_oom_current_exception();
     backtrace_oom_callsite_array();
     proxy_own_keys_huge_length();
+    global_object_proxies();
     global_object_prototype();
     slice_string_tocstring();
     immutable_array_buffer();
